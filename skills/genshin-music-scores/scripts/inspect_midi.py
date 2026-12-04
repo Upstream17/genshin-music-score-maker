@@ -12,6 +12,7 @@ import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import midi_to_midijson as m2  # noqa: E402
+import rhythm_quantize as rq  # noqa: E402
 
 GM_NAMES = [
     "Acoustic Grand Piano", "Bright Acoustic Piano", "Electric Grand Piano", "Honky-tonk Piano",
@@ -93,6 +94,12 @@ def _global_stats(notes, last: float, tempos):
           f"首音 {ons[0]:.3f}s｜tempo ≈{bpm:.1f}BPM")
     print(f"  音头间隔众数(ms): {gaps.most_common(6)}")
     print(f"  音符时值众数(ms): {durs.most_common(6)}")
+    td = rq.diagnose_timing(notes)
+    print(f"  节奏健康度: {td['summary']}")
+    if td["needs_quantize"]:
+        print("  ⚠ 疑似真人录制/非节拍器 MIDI（抖动或速度漂移较大），建议转换时启用 --quantize auto 或 rhythm_quantize.quantize_rhythm()。")
+    elif td["needs_chord_align"]:
+        print("  ⚠ 检测到和弦微错拍（>20%），建议启用 --quantize chords 或 align_chords_and_strums()。")
     if ons[0] > 0.5:
         print(f"  ⚠ 首音在 {ons[0]:.3f}s（存在前导空拍，转换可加 --trim-start 平移至 0.30s）")
 
@@ -131,6 +138,23 @@ def _tonality(notes):
         print(f"  {name:<8}{ratio * 100:5.1f}%")
     if rows[0][0] < 0.95:
         print("  ⚠ 最高调式覆盖率 <95%，可能含较多变化音或中途转调。")
+        segs = m2.detect_key_segments(notes)
+        if len(segs) >= 2:
+            mel_notes = [n for n in notes if n[4] != 9]
+            print("\n  --- 自动分段转调诊断（原 MIDI 时间轴）---")
+            for idx, sg in enumerate(segs, 1):
+                seg_ps = [n[2] for n in mel_notes if sg["start_s"] - 1e-6 <= n[0] <= sg["end_s"] + 1e-6]
+                tp_hi = sg["tp_mod12"] if sg["tp_mod12"] >= 0 else sg["tp_mod12"] + 12
+                tp_lo = tp_hi - 12
+                hi_under = sum(1 for p in seg_ps if p + tp_hi < m2.LO)
+                hi_over = sum(1 for p in seg_ps if p + tp_hi > m2.HI)
+                lo_under = sum(1 for p in seg_ps if p + tp_lo < m2.LO)
+                lo_over = sum(1 for p in seg_ps if p + tp_lo > m2.HI)
+                print(
+                    f"  段{idx}: {sg['start_s']:6.2f}-{sg['end_s']:6.2f}s (n={sg['count']:4d}, 白键 {sg['white_rate']*100:5.1f}%) | "
+                    f"高八度 {tp_hi:+d}: <C3={hi_under} >B5={hi_over} | "
+                    f"低八度 {tp_lo:+d}: <C3={lo_under} >B5={lo_over}"
+                )
 
 
 def _transpose_scan(notes):

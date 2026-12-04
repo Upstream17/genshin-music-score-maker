@@ -548,3 +548,306 @@ def transpose_midijson_doc(doc: dict, semitones: int):
     tag = f"整体移调（{semitones} 半音）：零折叠零吸附；低音键 {olow} → {nlow}"
     new_doc["description"] = f"{desc}｜{tag}" if desc else tag
     return new_doc, dict(total=ot, low_before=olow, low_after=nlow, dev_ms=dev)
+
+
+def detect_key_segments(notes, *, switch_penalty: float = 8.0, cluster_s: float = 0.035) -> list[dict]:
+    """用 Viterbi DP 在原 MIDI 时间轴上自动切分转调段落（过滤通道 9 鼓轨）。"""
+    notes5 = sorted((n for n in _as_note5(notes) if n[4] != 9), key=lambda x: (x[0], x[2]))
+    if not notes5:
+        return []
+    clusters = []
+    for n in notes5:
+        if not clusters or (n[0] - clusters[-1][0][0]) > cluster_s:
+            clusters.append([n])
+        else:
+            clusters[-1].append(n)
+
+    tps = list(range(-6, 6))
+    m_len = len(clusters)
+    dp = [[0.0] * 12 for _ in range(m_len)]
+    back = [[0] * 12 for _ in range(m_len)]
+    for ti, tp in enumerate(tps):
+        dp[0][ti] = sum(1.0 for x in clusters[0] if (x[2] + tp) % 12 not in MAJOR_PC)
+
+    for i in range(1, m_len):
+        cl = clusters[i]
+        emis = [sum(1.0 for x in cl if (x[2] + tp) % 12 not in MAJOR_PC) for tp in tps]
+        for ti in range(12):
+            best_c = dp[i - 1][ti]
+            best_p = ti
+            for pi in range(12):
+                if pi == ti:
+                    continue
+                c = dp[i - 1][pi] + switch_penalty
+                if c < best_c:
+                    best_c = c
+                    best_p = pi
+            dp[i][ti] = best_c + emis[ti]
+            back[i][ti] = best_p
+
+    cur = min(range(12), key=lambda ti: dp[-1][ti])
+    path = [0] * m_len
+    for i in range(m_len - 1, -1, -1):
+        path[i] = tps[cur]
+        cur = back[i][cur]
+
+    segs = []
+    s_idx = 0
+    for i in range(1, m_len + 1):
+        if i == m_len or path[i] != path[s_idx]:
+            tp = path[s_idx]
+            seg_notes = [x for cl in clusters[s_idx:i] for x in cl]
+            blacks = sum(1 for x in seg_notes if (x[2] + tp) % 12 not in MAJOR_PC)
+            ps = [x[2] for x in seg_notes]
+            segs.append({
+                "start_s": clusters[s_idx][0][0],
+                "end_s": clusters[i - 1][-1][0],
+                "tp_mod12": tp,
+                "count": len(seg_notes),
+                "black_count": blacks,
+                "white_rate": (len(seg_notes) - blacks) / max(1, len(seg_notes)),
+                "lo_orig": min(ps),
+                "hi_orig": max(ps),
+            })
+            s_idx = i
+    return segs
+
+
+def apply_section_transposes(notes, sections, *, orig_shift_s: float = 0.0):
+    """按原 MIDI 时间轴分段移调；sections 为 [(start_s, end_s, tp), ...]。"""
+    notes5 = _as_note5(notes)
+    sec_list = sorted((float(a), float(b), int(tp)) for a, b, tp in sections)
+    if not sec_list:
+        raise ValueError("sections 不能为空")
+
+    def _pick_tp(t_orig: float) -> int:
+        for a, b, tp in sec_list:
+            if a <= t_orig < b:
+                return tp
+        return sec_list[0][2] if t_orig < sec_list[0][0] else sec_list[-1][2]
+
+    out = []
+    over_hi = under_lo = 0
+    for s, e, p, ti, ch in notes5:
+        tp = _pick_tp(s + orig_shift_s)
+        np = p + tp
+        if np > HI:
+            over_hi += 1
+        elif np < LO:
+            under_lo += 1
+        out.append((s, e, np, ti, ch))
+
+    register_jumps = []
+    for i in range(len(sec_list) - 1):
+        dtp = sec_list[i + 1][2] - sec_list[i][2]
+        if abs(dtp) >= 7:
+            register_jumps.append((sec_list[i], sec_list[i + 1], dtp))
+
+    ps = [x[2] for x in out]
+    stats = {
+        "total": len(out),
+        "over_hi": over_hi,
+        "under_lo": under_lo,
+        "lo_pitch": min(ps) if ps else None,
+        "hi_pitch": max(ps) if ps else None,
+        "register_jumps": register_jumps,
+    }
+    return out, stats
+
+
+def resolve_accidentals_harmonically(
+    notes,
+    *,
+    cluster_s: float = 0.035,
+    passing_max_dur_s: float = 0.16,
+    drop_passing: bool = True,
+):
+    """按并发和声协和度解析变化音黑键（先识别孤立半音经过音，再评估 ±1 协和度）。"""
+    notes5 = sorted(_as_note5(notes), key=lambda x: (x[0], x[2]))
+    whites = [(s, e, p) for s, e, p, _, _ in notes5 if p % 12 in MAJOR_PC]
+
+    def _chord_score(cand_pc: int, chord_pcs: dict[int, float], bass_pc: int | None) -> float:
+        score = 0.0
+        for cpc, weight in chord_pcs.items():
+            iv = (cand_pc - cpc) % 12
+            if iv in (1, 11):
+                score -= 5.0 * weight
+            elif iv in (2, 10):
+                score -= 1.2 * weight
+            elif iv in (3, 4, 8, 9):
+                score += 3.0 * weight
+            elif iv in (5, 7):
+                score += 2.2 * weight
+            elif iv == 0:
+                score += 0.5 * weight
+        if bass_pc is not None:
+            biv = (cand_pc - bass_pc) % 12
+            if biv in (3, 4, 7):
+                score += 1.5
+            elif biv in (1, 11):
+                score -= 3.0
+        return score
+
+    out = []
+    dropped_passing = snapped_up = snapped_down = 0
+    by_pc = collections.Counter()
+
+    for idx, (s, e, p, ti, ch) in enumerate(notes5):
+        if p % 12 in MAJOR_PC:
+            out.append((s, e, p, ti, ch))
+            continue
+
+        # 1. 孤立纯半音经过音判定（无并发实音且前后白键呈级进夹心 p-1 / p+1）
+        if drop_passing and (e - s) <= passing_max_dur_s:
+            has_conc = any(
+                abs(s2 - s) <= cluster_s and (j != idx)
+                for j, (s2, _, _, _, _) in enumerate(notes5)
+            )
+            if not has_conc:
+                prev_w = [q for s2, _, q in whites if cluster_s < (s - s2) <= 0.40]
+                next_w = [q for s2, _, q in whites if cluster_s < (s2 - s) <= 0.40]
+                if prev_w and next_w and {prev_w[-1], next_w[0]} == {p - 1, p + 1}:
+                    dropped_passing += 1
+                    continue
+
+        # 2. 并发与局部和声打分
+        chord_pcs: collections.Counter = collections.Counter()
+        bass_p = None
+        for s2, e2, q in whites:
+            dt = abs(s2 - s)
+            if dt <= 0.04:
+                chord_pcs[q % 12] += 3.0
+                if bass_p is None or q < bass_p:
+                    bass_p = q
+            elif dt <= 0.25 or (s2 <= s <= e2):
+                chord_pcs[q % 12] += 1.0
+            elif dt <= 0.55:
+                chord_pcs[q % 12] += 0.35
+
+        bass_pc = (bass_p % 12) if bass_p is not None else None
+        su = _chord_score((p + 1) % 12, chord_pcs, bass_pc)
+        sd = _chord_score((p - 1) % 12, chord_pcs, bass_pc)
+        if abs(su - sd) > 1e-9:
+            delta = 1 if su > sd else -1
+        else:
+            prev_w = [q for s2, _, q in whites if 0.0 <= (s - s2) <= 0.40]
+            next_w = [q for s2, _, q in whites if 0.0 < (s2 - s) <= 0.40]
+            adj = (next_w[0] if next_w else (prev_w[-1] if prev_w else None))
+            if adj is not None and abs((p + 1) - adj) != abs((p - 1) - adj):
+                delta = 1 if abs((p + 1) - adj) < abs((p - 1) - adj) else -1
+            else:
+                delta = -1 if (p % 12) in (3, 6, 8) else 1
+
+        if delta > 0:
+            snapped_up += 1
+        else:
+            snapped_down += 1
+        by_pc[f"{PITCH_NAMES[p % 12]}->{delta:+d}"] += 1
+        out.append((s, e, p + delta, ti, ch))
+
+    stats = {
+        "dropped_passing": dropped_passing,
+        "snapped_up": snapped_up,
+        "snapped_down": snapped_down,
+        "by_pc": dict(by_pc),
+    }
+    return out, stats
+
+
+def lift_low_bass(notes, *, lo: int = LO, cluster_s: float = 0.035, drop_minor2nd: bool = True):
+    """把低于 C3(48) 的低音按八度上提，并剔除同簇重复或小二度刺耳碰撞（不改动音头时间）。"""
+    notes5 = sorted(_as_note5(notes), key=lambda x: (x[0], x[2]))
+    clusters = []
+    for n in notes5:
+        if not clusters or (n[0] - clusters[-1][0][0]) > cluster_s:
+            clusters.append([n])
+        else:
+            clusters[-1].append(n)
+
+    out = []
+    kept = dropped_dup = dropped_clash = 0
+    for cl in clusters:
+        in_range = {n[2] for n in cl if n[2] >= lo}
+        for s, e, p, ti, ch in cl:
+            if p >= lo:
+                out.append((s, e, p, ti, ch))
+                continue
+            lifted = p
+            while lifted < lo:
+                lifted += 12
+            if lifted in in_range:
+                dropped_dup += 1
+                continue
+            if drop_minor2nd and any(abs(lifted - q) == 1 for q in in_range):
+                dropped_clash += 1
+                continue
+            in_range.add(lifted)
+            kept += 1
+            out.append((s, e, lifted, ti, ch))
+
+    return out, {"kept": kept, "dropped_dup": dropped_dup, "dropped_clash": dropped_clash}
+
+
+def enforce_min_gap(
+    intervals,
+    *,
+    min_gap_s: float = 0.030,
+    trim_gap_s: float = 0.035,
+    min_dur_s: float = 0.030,
+):
+    """BetterGI 协议终检清理：合并 <trim_gap_s 叠击、拆解叠置重击、保证最短时长与最小间隔。"""
+    by_key = collections.defaultdict(list)
+    for s, e, p in intervals:
+        s_f = float(s)
+        e_f = max(float(e), s_f + min_dur_s)
+        by_key[int(p)].append((s_f, e_f))
+
+    merged_double = 0
+    iv_merged = []
+    for p, lst in by_key.items():
+        lst.sort(key=lambda x: (x[0], x[1]))
+        cur = []
+        for s_f, e_f in lst:
+            if cur and (s_f - cur[-1][0]) < trim_gap_s:
+                cur[-1] = (cur[-1][0], max(cur[-1][1], e_f))
+                merged_double += 1
+            else:
+                cur.append((s_f, e_f))
+        for s_f, e_f in cur:
+            iv_merged.append((s_f, e_f, p))
+    iv_merged.sort()
+
+    iv_split = split_retriggers(iv_merged, gap_s=trim_gap_s, min_dur_s=min_dur_s)
+
+    by_key2 = collections.defaultdict(list)
+    for s, e, p in iv_split:
+        by_key2[p].append([float(s), max(float(e), float(s) + min_dur_s)])
+
+    gap_trimmed = gap_dropped = 0
+    iv_final = []
+    for p, lst in by_key2.items():
+        lst.sort(key=lambda x: (x[0], x[1]))
+        cur = []
+        for s_f, e_f in lst:
+            if cur:
+                ps, pe = cur[-1]
+                if s_f - pe < min_gap_s:
+                    new_pe = s_f - trim_gap_s
+                    if new_pe - ps >= min_dur_s:
+                        cur[-1][1] = new_pe
+                        gap_trimmed += 1
+                    else:
+                        if (e_f - s_f) > (pe - ps):
+                            cur[-1] = [s_f, e_f]
+                        gap_dropped += 1
+                        continue
+            cur.append([s_f, e_f])
+        for s_f, e_f in cur:
+            iv_final.append((s_f, e_f, p))
+    iv_final.sort()
+    return iv_final, {
+        "merged_double": merged_double,
+        "gap_trimmed": gap_trimmed,
+        "gap_dropped": gap_dropped,
+        "count": len(iv_final),
+    }

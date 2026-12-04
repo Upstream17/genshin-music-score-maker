@@ -16,6 +16,7 @@ sys.path.insert(0, HERE)
 import audio_preview as apv   # noqa: E402
 import inspect_midi as imp    # noqa: E402
 import midi_to_midijson as m2  # noqa: E402
+import rhythm_quantize as rq  # noqa: E402
 import verify_score as vs     # noqa: E402
 
 ROOT = os.path.abspath(os.path.join(HERE, "..", "..", ".."))
@@ -88,6 +89,18 @@ def _cmd_convert(args) -> int:
             continue
 
         notes = _pick_tracks(smf["notes"], args.tracks, args.melody_only)
+        q_tag = ""
+        if args.quantize == "chords":
+            notes, _, qst = rq.align_chords_and_strums(notes)
+            q_tag = f"｜和弦去抖(合并{qst['merged_2hand']}/保扫弦{qst['fast_strums']})"
+            print(f"  和弦去抖: {qst['clusters']} 簇｜合并双手错拍 {qst['merged_2hand']}｜保留扫弦 {qst['fast_strums']}")
+        elif args.quantize == "auto":
+            notes, qst = rq.quantize_rhythm(notes, bpm=args.target_bpm)
+            q_tag = f"｜稳拍({qst['target_bpm']:.1f}BPM/保扫弦{qst['fast_strums']}+连奏{qst['rolls_preserved']})"
+            print(
+                f"  自动稳拍: {qst['est_bpm']:.1f}→{qst['target_bpm']:.1f}BPM｜骨架 {qst['skeleton_count']}｜"
+                f"保留扫弦 {qst['fast_strums']} + 连奏 {qst['rolls_preserved']}｜步误差中位 {qst['step_err_med_ms']:.1f}ms"
+            )
         if args.trim_start:
             notes, trimmed = m2.trim_leading_silence(notes)
             if trimmed > 0:
@@ -113,7 +126,7 @@ def _cmd_convert(args) -> int:
 
         title = _safe_title(args.name or os.path.splitext(os.path.basename(fp))[0])
         desc = (
-            f"源：MIDI(.mid)｜原文件：{os.path.basename(fp)}｜模式 {args.mode}｜移调 {args.transpose:+d}｜"
+            f"源：MIDI(.mid)｜原文件：{os.path.basename(fp)}｜模式 {args.mode}｜移调 {args.transpose:+d}{q_tag}｜"
             f"原音符 {st['total']}，可演奏 {st['mapped_notes']}，八度折叠 {st['folded']}，"
             f"半音吸附 ↑{st['snapped_up']}/↓{st['snapped_down']}，"
             f"原映射率 {st['orig_ok'] / max(st['total'], 1) * 100:.1f}%"
@@ -213,6 +226,9 @@ def main():
     p_conv.add_argument("--melody-only", action="store_true", help="只保留音符最多的一轨")
     p_conv.add_argument("--max-keys", type=int, default=0, help="同刻最多按键数（0=不限）")
     p_conv.add_argument("--trim-start", action="store_true", help="裁剪 >0.3s 的开头空拍至 0.30s")
+    p_conv.add_argument("--quantize", choices=["none", "chords", "auto"], default="none",
+                        help="节奏去抖/稳拍（chords=仅对齐和弦，auto=全曲自动稳拍并保留扫弦）")
+    p_conv.add_argument("--target-bpm", type=float, default=None, help="配合 --quantize auto 指定目标 BPM")
     p_conv.add_argument("--dry-run", action="store_true", help="只分析不写盘")
     p_conv.add_argument("--verify", action="store_true", help="写盘后顺带跑交付验收汇总")
     p_conv.add_argument("--mono", action="store_true", help="配合 --verify 收紧单声部大音程阈值")
