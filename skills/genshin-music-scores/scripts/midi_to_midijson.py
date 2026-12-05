@@ -318,6 +318,9 @@ def convert(notes, mode: str = "snap", transpose: int = 0, max_press_s=None):
     可读信息，源谱写 3.6s 就保留 3.6s。**真正要修的是坏数据**（漏 Note-Off 拉出的跨曲
     长音、同 tick 的零时长音），那两件事在 `parse_smf()` 里已经兜住了。
 
+    同键多声部叠置在合并阶段按起点分流：起点相同（重复轨）去重、起点拉得开的**截短
+    前一条**（两次击弦都保留，不吞音）、起点太密的才合并。全曲每层各自变换后再调用。
+
     给 `max_press_s` 传一个小值（如 0.2）才会统一截短按压时长，仅在"卷帘太长看不清"
     这类显示偏好下使用。
     """
@@ -325,7 +328,7 @@ def convert(notes, mode: str = "snap", transpose: int = 0, max_press_s=None):
     st = dict(
         total=0, orig_ok=0, mapped=0, mapped_notes=0, folded=0,
         snapped_up=0, snapped_down=0, dropped=0, merged=0, retrigger=0,
-        gap_fixed=0, max_chord=0, press_clamped=0,
+        truncated=0, max_chord=0, press_clamped=0,
     )
     min_dur = MIN_NOTE_MS / 1000.0
     max_press = max(float(max_press_s), min_dur) if max_press_s else float("inf")
@@ -382,42 +385,40 @@ def convert(notes, mode: str = "snap", transpose: int = 0, max_press_s=None):
     bykey = collections.defaultdict(list)
     for s, e, v in plan:
         bykey[v].append((s, e))
+    # 一个键同一时刻只能有一次触键。按起点处理三种情况：
+    #   起点相同（重复轨 / 复制轨）→ 合并成一条
+    #   起点拉得开（够放下一个最短音 + 一次空隙）→ **把前一条截短，两次击弦都保留**
+    #   起点太密（< min_dur + RETRIG_GAP）→ 物理上分辨不开，只算一次击弦
+    RETRIG_GAP = 0.035
+    SAME_HIT = 0.001
     intervals = []
     for v, iv in bykey.items():
         iv.sort()
-        cur = None
+        out = []
         for s, e in iv:
-            if cur and s < cur[1] - 1e-6:
-                cur = (cur[0], max(cur[1], e))
+            if not out:
+                out.append((s, e))
+                continue
+            ps, pe = out[-1]
+            if abs(s - ps) <= SAME_HIT:
+                out[-1] = (ps, max(pe, e))
                 st["merged"] += 1
-            else:
-                if cur and s <= cur[1] + 1e-6:
+            elif s - ps >= min_dur + RETRIG_GAP:
+                if s < pe + RETRIG_GAP:          # 前音尾巴压到后音 → 截短，别合并
+                    out[-1] = (ps, s - RETRIG_GAP)
+                    st["truncated"] += 1
+                else:
                     st["retrigger"] += 1
-                if cur:
-                    intervals.append((cur[0], cur[1], v))
-                cur = (s, e)
-        if cur:
-            intervals.append((cur[0], cur[1], v))
+                out.append((s, e))
+            else:
+                out[-1] = (ps, max(pe, e))
+                st["merged"] += 1
+        intervals.extend((s, e, v) for s, e in out)
+    intervals.sort()
     st["mapped"] = len(intervals)
 
-    bykey_fix = collections.defaultdict(list)
-    for s, e, v in intervals:
-        bykey_fix[v].append([s, e])
-    fixed_intervals = []
-    for v, iv in bykey_fix.items():
-        iv.sort()
-        for i in range(len(iv) - 1):
-            if iv[i + 1][0] - iv[i][1] < min_dur:
-                ne = iv[i + 1][0] - min_dur
-                if ne - iv[i][0] >= min_dur:
-                    iv[i][1] = ne
-                    st["gap_fixed"] += 1
-        for s, e in iv:
-            fixed_intervals.append((s, e, v))
-    fixed_intervals.sort()
-
     ev = []
-    for s, e, _ in fixed_intervals:
+    for s, e, _ in intervals:
         ev.append((s, 1))
         ev.append((e, -1))
     ev.sort(key=lambda x: (x[0], x[1]))
@@ -426,7 +427,7 @@ def convert(notes, mode: str = "snap", transpose: int = 0, max_press_s=None):
         cur += d
         mx = max(mx, cur)
     st["max_chord"] = mx
-    return fixed_intervals, st
+    return intervals, st
 
 
 def to_midijson(intervals):
