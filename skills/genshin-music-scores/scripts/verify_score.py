@@ -45,8 +45,8 @@ def analyse_score(path: str, expect_first=None, mono: bool = False):
     rows.append(_check("时长中位数", f"{durs[len(durs) // 2]}ms", durs[len(durs) // 2] >= 150,
                        warn=durs[len(durs) // 2] >= 60,
                        note="<60ms 常见于时值当结束时刻误算或短音截断"))
-    rows.append(_check("最长单音", f"{durs[-1]}ms", durs[-1] <= 3000, warn=durs[-1] <= 8000,
-                       note="拨弦琴没有延音；>3s 基本是源 MIDI 漏 Note-Off 留下的卡键"))
+    rows.append(_check("最长单音", f"{durs[-1]}ms", durs[-1] <= 4000, warn=durs[-1] <= 8000,
+                       note="源谱写多长就留多长（琴没延音，不影响听感）；>8s 基本是漏 Note-Off 的卡键"))
     floor_n = sum(1 for d in durs if d <= m2.MIN_NOTE_MS)
     floor_pct = 100.0 * floor_n / len(durs)
     rows.append(_check("30ms 压线音", f"{floor_n} ({floor_pct:.1f}%)", floor_pct <= 5.0,

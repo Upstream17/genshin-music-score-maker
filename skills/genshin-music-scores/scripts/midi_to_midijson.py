@@ -32,7 +32,7 @@ PITCH_NAMES = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"]
 LOW_KEYS = set("ZXCVBNM")
 
 MIN_NOTE_MS = 30
-MAX_PRESS_S = 0.20        # 按压时长归一化上限：拨弦琴没有延音，按住多久对声音无影响
+MAX_PRESS_S = 0.20        # 仅供 convert(max_press_s=...) 显式启用时参考；默认不截短按压时长
 PAIR_MAXAGE_S = 4.0       # 开音挂了超过这么久，视为源文件漏了 Note-Off（改关最新开音，防传染）
 ORPHAN_TAIL_S = 0.5       # 曲终仍未闭合的音符，按这个时值收束（不再一路拉到曲尾）
 ZERO_LEN_FIX_S = 0.12     # 源里 on/off 同 tick 的零时长音，补成这个时值（不得越过同键下一个音）
@@ -310,13 +310,16 @@ def split_retriggers(intervals, gap_s: float = 0.035, min_dur_s: float = 0.030):
     return out
 
 
-def convert(notes, mode: str = "snap", transpose: int = 0, max_press_s: float = MAX_PRESS_S):
+def convert(notes, mode: str = "snap", transpose: int = 0, max_press_s=None):
     """将音符列表映射为 21 键按压区间 [(start_s, end_s, pitch), ...]，返回 (intervals, stats)。
 
-    `max_press_s` 统一压掉按键时长：风物之诗琴是拨弦，按下即发声、声音自行衰减，
-    **按住多久对听感没有任何影响**；而虚假的长按会占住键位，让后来的同键音符被
-    合并吞掉，也会把「最大同按」统计撑大。因此这里默认把按压时长截到 0.20s
-    （下限仍是 30ms）。传 `max_press_s=None` 可关闭（仅在需要保留原始时值做分析时用）。
+    ⚠ **默认保留源 MIDI 的原始时值**（`max_press_s=None`）。风物之诗琴是拨弦，按住多久
+    对听感没有影响——但这不等于时值该被抹掉：按键长条在钢琴卷帘里就是"这个音多长"的
+    可读信息，源谱写 3.6s 就保留 3.6s。**真正要修的是坏数据**（漏 Note-Off 拉出的跨曲
+    长音、同 tick 的零时长音），那两件事在 `parse_smf()` 里已经兜住了。
+
+    给 `max_press_s` 传一个小值（如 0.2）才会统一截短按压时长，仅在"卷帘太长看不清"
+    这类显示偏好下使用。
     """
     notes5 = _as_note5(notes)
     st = dict(
