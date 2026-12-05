@@ -25,7 +25,7 @@ def _check(name, value, ok, warn=None, fmt=str, note=""):
 
 
 def analyse_score(path: str, expect_first=None, mono: bool = False):
-    """读取 type:midi JSON，按真实 bpm/ticks 执行 11 项交付硬验收。"""
+    """读取 type:midi JSON，按真实 bpm/ticks 执行 16 项交付硬验收。"""
     doc, intervals_s, piv = m2.load_json_intervals(path)
     on = sorted((round(s * 1000), round(e * 1000), p) for s, e, p in intervals_s)
     if not on:
@@ -45,6 +45,13 @@ def analyse_score(path: str, expect_first=None, mono: bool = False):
     rows.append(_check("时长中位数", f"{durs[len(durs) // 2]}ms", durs[len(durs) // 2] >= 150,
                        warn=durs[len(durs) // 2] >= 60,
                        note="<60ms 常见于时值当结束时刻误算或短音截断"))
+    rows.append(_check("最长单音", f"{durs[-1]}ms", durs[-1] <= 3000, warn=durs[-1] <= 8000,
+                       note="拨弦琴没有延音；>3s 基本是源 MIDI 漏 Note-Off 留下的卡键"))
+    floor_n = sum(1 for d in durs if d <= m2.MIN_NOTE_MS)
+    floor_pct = 100.0 * floor_n / len(durs)
+    rows.append(_check("30ms 压线音", f"{floor_n} ({floor_pct:.1f}%)", floor_pct <= 5.0,
+                       warn=floor_pct <= 20.0,
+                       note="30ms 是下限；源里 <30ms 的极短音会垫到这里，比例高才可疑"))
 
     low = sum(1 for p in seq if p < 60)
     mid = sum(1 for p in seq if 60 <= p < 72)

@@ -23,6 +23,8 @@ description: Use when analyzing, converting, arranging, or repairing Genshin mus
    - **单位规范**：`midi_to_midijson` 与 `rhythm_quantize` 转换接口均使用**秒（float）**；`score_cli.py excerpt --win` 与 `decode_events()` 内部事件使用**毫秒（int）**。
    - **时间轴与处理顺序规范**：**所有带时间窗的操作（分段移调定界、和声解析、节奏锚点匹配、裁剪尾段）一律在原 MIDI 时间轴上完成**；`trim_leading_silence()` 统一放在所有时间索引操作之后执行（或若先裁剪，则必须把原时间轴偏移 `shift` 加回后再比对），严禁把裁剪后时间与原 MIDI 时间混用。
    - **同音高叠置（长音未松 + 同刻重击）**：源 MIDI 常见「长音还按着、同一音高再击一次」（钢琴踏板/连奏）。拨弦琴一个键一次触键，做法是**把长音提前 35ms 松开，再从重击时刻按下**，保留成两个首尾相接的音块；直接调用 `m2.enforce_min_gap()` 即可完成合并叠击、拆重击与 30ms 硬底线保障。
+   - **按压时长没有音乐意义，默认归一化**：风物之诗琴是**拨弦**——按下即发声、按住不会延长、松开也不会掐断。所以 `convert()` 默认把每个按键时长截到 **200ms**（参数 `max_press_s`，下限仍是 30ms，传 `None` 关闭）。虚假长按的真实危害不是"听着宽"，而是**占住键位**：`convert()` 合并同键重叠区间时按下时刻取最早那个，一个跨全曲的幽灵长按会把它之后所有同键击弦吞掉。**不要为了"忠于原谱时值"去放宽它。**
+   - **同音连奏的 Note-On/Note-Off 配对是歧义的**：DAW 常把第 N 个音的 Note-Off 排在第 N+1 个音的 Note-On **之后**（同 tick），此刻栈里有两个开音。`parse_smf()` 用**混合策略**：默认 FIFO（off 关最老的开音），仅当最老开音已挂超过 `PAIR_MAXAGE_S=4s`（源文件漏 Note-Off）时改关最新的；曲终仍未闭合的音按 `ORPHAN_TAIL_S=0.5s` 收束并在 stderr 告警，返回值带 `orphans`/`cascades` 计数。⚠ **不要用 LIFO**——会把刚按下的音判成 0ms 细条（`convert` 再把它垫成 30ms），同时把旧音拖成跨段长音。
 
 ---
 
@@ -35,7 +37,7 @@ description: Use when analyzing, converting, arranging, or repairing Genshin mus
 | `inspect` | **陌生 MIDI 首选诊断**：输出 GM 轨角色（自动标出通道 9 鼓轨）、分桶密度、24 调覆盖、转调自动分段诊断（含高/低八度越界对比）、`-6..+6` 移调表、节奏健康度（微错拍/拍点抖动/速度漂移）、顶声部音区与重复半场检测 | `score_cli.py inspect "歌.mid"`（可加 `--tracks-only` / `--structure-only`） |
 | `convert` | **MIDI 转 21 键 JSON**：支持单首/批量、选轨、移调、限制同按、裁剪开头空拍、节奏去抖/稳拍（`--quantize`）与转换后顺带验收 | `score_cli.py convert "歌.mid" --name "曲名" --transpose -4 --quantize auto --trim-start --verify --outdir output` |
 | `transpose` | **已有 JSON 整体平移**：最常用于 `±12` 升降八度，自带键合法性与重放强校验 | `score_cli.py transpose score.json --semitones -12 --outdir output` |
-| `verify` | **交付前硬验收 / 外科手术对比**：跑 11 项硬指标（`FAIL` 退出码为 1）；传 `--diff-base` 证明编辑窗外零改动 | `score_cli.py verify "output/曲名.json" --mono`<br>`score_cli.py verify new.json --diff-base old.json --windows 115.5-117.3` |
+| `verify` | **交付前硬验收 / 外科手术对比**：跑 16 项硬指标（`FAIL` 退出码为 1；含「最长单音」抓漏 Note-Off 卡键、「30ms 压线音」抓同音连奏配对错误）；传 `--diff-base` 证明编辑窗外零改动 | `score_cli.py verify "output/曲名.json" --mono`<br>`score_cli.py verify new.json --diff-base old.json --windows 115.5-117.3` |
 | `excerpt` | **多版争议点 A/B 剪辑**：截取多份候选的指定毫秒区间拼成短对照 JSON | `score_cli.py excerpt output/ab --src A=a.json --src B=b.json --win 56000:62500` |
 | `preview` | **快速渲 MP3 试听**（需 `numpy` + `ffmpeg`）：合成为加性拨弦音频用于多版差异对比 | `score_cli.py preview output/ab --outdir output/audio --bitrate 64k` |
 

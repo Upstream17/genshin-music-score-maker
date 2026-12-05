@@ -11,12 +11,14 @@
 """
 from __future__ import annotations
 
+import bisect
 import collections
 import copy
 import json
 import os
 import re
 import struct
+import sys
 
 KEYMAP = {
     48: "Z", 50: "X", 52: "C", 53: "V", 55: "B", 57: "N", 59: "M",
@@ -30,10 +32,15 @@ PITCH_NAMES = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"]
 LOW_KEYS = set("ZXCVBNM")
 
 MIN_NOTE_MS = 30
+MAX_PRESS_S = 0.20        # 按压时长归一化上限：拨弦琴没有延音，按住多久对声音无影响
+PAIR_MAXAGE_S = 4.0       # 开音挂了超过这么久，视为源文件漏了 Note-Off（改关最新开音，防传染）
+ORPHAN_TAIL_S = 0.5       # 曲终仍未闭合的音符，按这个时值收束（不再一路拉到曲尾）
+ZERO_LEN_FIX_S = 0.12     # 源里 on/off 同 tick 的零时长音，补成这个时值（不得越过同键下一个音）
 JSON_BPM = 60
 JSON_TICKS = 1000
 
 _PART_RE = re.compile(r"^([DU])([A-Z@]+)(\d+)$")
+_WARNED_PATHS = set()      # 同一文件只告警一次（批量转换时避免刷屏）
 
 
 def note_name(pitch: int) -> str:
@@ -51,7 +58,14 @@ def _vlq(data: bytes, idx: int):
 
 
 def parse_smf(path: str) -> dict:
-    """解析标准 MIDI 文件（仅支持 PPQ 时间基准，不含 pitch bend 0xE0 自动累加）。"""
+    """解析标准 MIDI 文件（仅支持 PPQ 时间基准，不含 pitch bend 0xE0 自动累加）。
+
+    同音连奏的 Note-On / Note-Off 配对采用**混合策略**：默认 FIFO（off 关最老的开音），
+    仅当最老开音已挂超过 `PAIR_MAXAGE_S`（源文件漏 Note-Off）时改关最新的，避免一个
+    漏 off 沿该音高向后传染成长音。曲终未闭合的音按 `ORPHAN_TAIL_S` 收束，源里同 tick
+    的零时长音按 `ZERO_LEN_FIX_S` 补齐（有界，不越过同键下一个音）。三类修复都会在
+    stderr 告警一次，返回值额外带 `orphans` / `cascades` / `zero_fixed` 计数。
+    """
     d = open(path, "rb").read()
     if d[:4] != b"MThd":
         raise ValueError("不是标准 MIDI 文件（缺 MThd）")
@@ -128,6 +142,7 @@ def parse_smf(path: str) -> dict:
 
     notes, opened = [], {}
     programs = {}
+    orphans = cascades = 0
     for ti, tr in enumerate(tracks):
         tr_prog = {}
         for e in tr:
@@ -136,25 +151,71 @@ def parse_smf(path: str) -> dict:
                 tr_prog.setdefault(ch, prog)
             elif e[1] == "on":
                 n, _, ch = e[2]
-                # 同轨同通道同音高可叠置（踏板延音/连奏重叠）：用 LIFO 栈匹配 on/off，
-                # 否则后一个 on 会覆盖前一个已开的音，导致前一个音整条丢失。
+                # 同轨同通道同音高可以叠置（连奏/踏板）：逐个压栈，等对应的 off 来关。
                 opened.setdefault((ti, ch, n), []).append(e[0])
             elif e[1] == "off":
                 n, ch = e[2]
                 stack = opened.get((ti, ch, n))
-                if stack:
+                if not stack:
+                    continue
+                # 同音连奏的 off 常与下一个 on 同 tick 且排在 on 之后，此时栈里有两个开音。
+                # 约定 off 关「最老」的那个（FIFO）——关最新的会把刚按下的音判成 0ms 细条。
+                # 但当最老的开音已经挂了 PAIR_MAXAGE_S 以上（源文件漏了 Note-Off），
+                # 说明这个 off 本来属于新音；此时改关最新的，否则漏一处会沿着该音高
+                # 后面每个音一路传染成长音。
+                if len(stack) > 1 and to_sec(e[0]) - to_sec(stack[0]) > PAIR_MAXAGE_S:
                     st = stack.pop()
-                    notes.append((to_sec(st), to_sec(e[0]), n, ti, ch))
+                    cascades += 1
+                else:
+                    st = stack.pop(0)
+                notes.append((to_sec(st), to_sec(e[0]), n, ti, ch))
         programs[ti] = tr_prog
 
     last_tick = max((e[0] for tr in tracks for e in tr), default=0)
     last = to_sec(last_tick)
     for (ti, ch, n), stack in opened.items():
         for st in stack:
-            notes.append((to_sec(st), last, n, ti, ch))
+            # 曲终仍未闭合：按 ORPHAN_TAIL_S 收束。以前是拉到曲尾 last，
+            # 一个漏掉的 Note-Off 就能造出跨全曲的幽灵长按（并把后续同键音符吞掉）。
+            orphans += 1
+            notes.append((to_sec(st), min(last, to_sec(st) + ORPHAN_TAIL_S), n, ti, ch))
+    # 零时长音修复：源里 on/off 落在同一 tick 时，配对出来是 0 秒。
+    # 拨弦琴的按压时长不参与发声，30ms 和 120ms 听感完全一样；但 30ms 会被验收
+    # 误判成配对伪影，且它占住键位的时间太短没有意义。这里补一个**有界**的时值：
+    # 不得超过同键下一个音的起点，避免补出来的长音把后面那次击弦合并吞掉。
+    zero_fixed = 0
+    if any(e - s <= 0 for s, e, n, ti, ch in notes):
+        starts = collections.defaultdict(list)
+        for s, e, n, ti, ch in notes:
+            starts[(ti, ch, n)].append(s)
+        for k in starts:
+            starts[k].sort()
+        fixed = []
+        for s, e, n, ti, ch in notes:
+            if e - s <= 0:
+                lst = starts[(ti, ch, n)]
+                j = bisect.bisect_right(lst, s)
+                avail = (lst[j] - s) if j < len(lst) else ZERO_LEN_FIX_S
+                e = s + max(min(ZERO_LEN_FIX_S, avail), MIN_NOTE_MS / 1000.0)
+                zero_fixed += 1
+            fixed.append((s, e, n, ti, ch))
+        notes = fixed
+
+    if (orphans or cascades or zero_fixed) and path not in _WARNED_PATHS:
+        _WARNED_PATHS.add(path)
+        bits = []
+        if orphans:
+            bits.append(f"{orphans} 个音缺 Note-Off（按 {ORPHAN_TAIL_S:.1f}s 收束）")
+        if cascades:
+            bits.append(f"{cascades} 处连奏配对改关最新开音")
+        if zero_fixed:
+            bits.append(f"{zero_fixed} 个零时长音已补 {ZERO_LEN_FIX_S:.2f}s")
+        sys.stderr.write(f"[parse_smf] {os.path.basename(path)}: 源数据已修复 —— " + "、".join(bits) + "\n")
 
     names = [next((e[2] for e in tr if e[1] == "name"), f"轨道{ti + 1}") for ti, tr in enumerate(tracks)]
-    return dict(fmt=fmt, div=div, notes=notes, tempos=tempos, last=last, names=names, programs=programs)
+    return dict(fmt=fmt, div=div, notes=notes, tempos=tempos, last=last, names=names,
+                programs=programs, orphans=orphans, cascades=cascades,
+                zero_fixed=zero_fixed, pairing="hybrid")
 
 
 def fold(note: int) -> int:
@@ -249,16 +310,30 @@ def split_retriggers(intervals, gap_s: float = 0.035, min_dur_s: float = 0.030):
     return out
 
 
-def convert(notes, mode: str = "snap", transpose: int = 0):
-    """将音符列表映射为 21 键按压区间 [(start_s, end_s, pitch), ...]，返回 (intervals, stats)。"""
+def convert(notes, mode: str = "snap", transpose: int = 0, max_press_s: float = MAX_PRESS_S):
+    """将音符列表映射为 21 键按压区间 [(start_s, end_s, pitch), ...]，返回 (intervals, stats)。
+
+    `max_press_s` 统一压掉按键时长：风物之诗琴是拨弦，按下即发声、声音自行衰减，
+    **按住多久对听感没有任何影响**；而虚假的长按会占住键位，让后来的同键音符被
+    合并吞掉，也会把「最大同按」统计撑大。因此这里默认把按压时长截到 0.20s
+    （下限仍是 30ms）。传 `max_press_s=None` 可关闭（仅在需要保留原始时值做分析时用）。
+    """
     notes5 = _as_note5(notes)
     st = dict(
         total=0, orig_ok=0, mapped=0, mapped_notes=0, folded=0,
         snapped_up=0, snapped_down=0, dropped=0, merged=0, retrigger=0,
-        gap_fixed=0, max_chord=0,
+        gap_fixed=0, max_chord=0, press_clamped=0,
     )
     min_dur = MIN_NOTE_MS / 1000.0
+    max_press = max(float(max_press_s), min_dur) if max_press_s else float("inf")
     plan = []
+
+    def _press(s, e):
+        e2 = max(e, s + min_dur)
+        if e2 - s > max_press:
+            st["press_clamped"] += 1
+            e2 = s + max_press
+        return s, e2
 
     for start, end, n, _, _ in notes5:
         st["total"] += 1
@@ -269,7 +344,7 @@ def convert(notes, mode: str = "snap", transpose: int = 0):
 
         if mode == "drop":
             if f in KEYMAP:
-                plan.append((start, max(end, start + min_dur), f))
+                plan.append((*_press(start, end), f))
             else:
                 st["dropped"] += 1
             continue
@@ -277,7 +352,7 @@ def convert(notes, mode: str = "snap", transpose: int = 0):
         folded = f != t
         if mode == "raw":
             if f in KEYMAP:
-                plan.append((start, max(end, start + min_dur), f))
+                plan.append((*_press(start, end), f))
                 st["folded"] += int(folded)
             else:
                 st["dropped"] += 1
@@ -296,7 +371,7 @@ def convert(notes, mode: str = "snap", transpose: int = 0):
             tgt, snapped, direction = snap(fold(tgt), ctx)
         if snapped:
             st["snapped_up" if direction > 0 else "snapped_down"] += 1
-        plan.append((start, max(end, start + min_dur), tgt))
+        plan.append((*_press(start, end), tgt))
         st["folded"] += int(folded)
 
     st["mapped_notes"] = len(plan)
