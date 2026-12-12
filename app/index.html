@@ -38,6 +38,12 @@
 
   --danger:     #a8432f;
 
+  --learn-hit:       #17b37b;
+  --learn-hit-fx:    rgba(31, 214, 145, .42);
+  --learn-miss:      #d6443b;
+  --learn-miss-fx:   rgba(214, 68, 59, .40);
+  --learn-hint-fill: rgba(47, 107, 88, .16);
+
   --serif: "Songti SC", "Source Han Serif SC", "Noto Serif CJK SC", "SimSun", Georgia, serif;
   --sans:  "Segoe UI", "Microsoft YaHei UI", "Microsoft YaHei", "PingFang SC", system-ui, sans-serif;
   --mono:  "Cascadia Mono", "Consolas", "SF Mono", ui-monospace, monospace;
@@ -653,7 +659,10 @@ html, body {
 .btn-sm { padding: 4px 9px; font-size: 11.5px; }
 .btn-icon { width: 32px; height: 32px; padding: 0; }
 .ico { width: 14px; height: 14px; fill: currentColor; stroke: none; }
-.ico [stroke], .ico path[fill="none"] { fill: none; }
+/* 线条型图标（svg 根上写了 stroke 属性）：上面的 CSS stroke:none / fill 会盖过 SVG 展示属性，
+   导致描边消失、开放路径被填成色块（<line> 直接不可见）。这里显式恢复描边、取消填充。 */
+.ico[stroke] { fill: none; stroke: currentColor; }
+.ico [stroke]:not([stroke="none"]), .ico path[fill="none"] { fill: none; }
 
 .btn-play { min-width: 92px; }
 .btn-play .ico-pause { display: none; }
@@ -873,6 +882,42 @@ html, body {
   border-color: var(--accent);
   background: var(--accent-soft);
 }
+
+/* 学习模式：HUD + 琴键提示 / 击中 / 错过 */
+.learn-hud {
+  display: inline-flex; align-items: center; gap: 8px;
+  flex: 1 1 90px; min-width: 0;
+  font-size: 11px; color: var(--ink-3);
+  font-variant-numeric: tabular-nums; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.learn-hud[hidden] { display: none; }
+.learn-hud b { color: var(--ink); font-weight: 600; }
+.learn-hud .lh-hit b { color: var(--learn-hit); }
+.learn-hud .lh-miss b { color: var(--learn-miss); }
+.app.is-learning .edit-info,
+.app.is-learning .edit-ops { display: none; }
+
+.key-hint, .key-fx {
+  position: absolute; inset: 0;
+  border-radius: inherit;
+  pointer-events: none;
+  opacity: 0;
+}
+/* 提示：音符逼近时从底部向上「灌满」，进入判定窗口时描边加粗 */
+.key-hint {
+  border: 1.5px solid var(--accent);
+  background: linear-gradient(to top,
+    var(--learn-hint-fill) 0, var(--learn-hint-fill) calc(var(--h, 0) * 100%),
+    transparent calc(var(--h, 0) * 100%));
+}
+.key.is-hinted .key-hint { opacity: calc(.4 + var(--h, 0) * .6); }
+.key.is-hinted .key-base .k-letter { color: var(--accent); font-weight: 600; }
+.key.is-due .key-hint { opacity: 1; border-width: 3px; }
+/* 击中 / 错过：瞬间出现，移除 class 后淡出 */
+.key-fx { transition: opacity .32s ease-out; }
+.key.is-hit .key-fx, .key.is-miss .key-fx { transition: none; opacity: 1; }
+.key.is-hit .key-fx { background: var(--learn-hit-fx); box-shadow: inset 0 0 0 2px var(--learn-hit); }
+.key.is-miss .key-fx { background: var(--learn-miss-fx); box-shadow: inset 0 0 0 2px var(--learn-miss); }
 .select-xs {
   max-width: 72px;
   height: 23px;
@@ -1211,6 +1256,12 @@ input[type="range"]:focus-visible::-webkit-slider-thumb { background: var(--acce
   --accent-soft: #1d322b;
 
   --danger:      #d66a54;
+
+  --learn-hit:       #4fe0a8;
+  --learn-hit-fx:    rgba(79, 224, 168, .36);
+  --learn-miss:      #ef5f55;
+  --learn-miss-fx:   rgba(239, 95, 85, .38);
+  --learn-hint-fill: rgba(61, 140, 114, .30);
 }
 :root[data-theme="dark"] .btn-rec.is-rec {
   border-color: #6b382e;
@@ -1434,9 +1485,11 @@ input[type="range"]:focus-visible::-webkit-slider-thumb { background: var(--acce
             <button id="btnRecord" class="btn btn-xs btn-rec" type="button" title="开启键盘录制：边播放边弹奏实时录入旋律，按住琴键随时间轴后移实时拉长音符">
               <i class="rec-dot"></i><span id="btnRecordLabel">录制</span>
             </button>
+            <button id="btnLearn" class="btn btn-xs btn-toggle btn-learn" type="button" aria-pressed="false" title="学习模式：曲谱静音滚动，由你敲键发声；音符到达判定线附近时按下即击中（变亮），漏按则标红。琴键会提前亮起提示，按空格可随时暂停/继续">学习</button>
             <button id="btnHelp" class="btn btn-xs btn-help" type="button" title="操作说明与快捷键（?）" aria-label="操作说明与快捷键">?</button>
             <span class="vrule"></span>
             <span id="editInfo" class="edit-info">未选择曲目</span>
+            <span id="learnHud" class="learn-hud" hidden></span>
           </div>
 
           <div class="roll-head-right">
@@ -1517,6 +1570,15 @@ input[type="range"]:focus-visible::-webkit-slider-thumb { background: var(--acce
           <li><b>顶部时间轴拖选（类 Excel 选整列）</b>：在上方<b>时间轴表头</b>按住左键横向拖拽，即可选中<b>整个时间段空间</b>（贯穿全列高亮）；此时按 <span class="help-kbd">Delete</span> 或点击工具栏 <b>「✂ 删时间段」</b>，即可直接删掉这一整段时间（含空白与音符），并将后续所有音符<b>自动整体前移填补</b>。</li>
           <li><b>时间轴浏览与曲目管理</b>：轻点顶部时间轴表头跳转进度，滚轮或右键拖拽平移时间轴（<span class="help-kbd">Ctrl</span>+滚轮缩放窗口）；点击主标题或歌单项右侧 <span class="help-kbd">✎</span> 内联改名，<span class="help-kbd">×</span> 单独删除曲目。</li>
           <li><b>保存与另存为（顶栏）</b>：在 Chrome / Edge（在线版）通过「导入曲谱」或拖放打开本地 <code>.json</code> 后，按 <span class="help-kbd">Ctrl+S</span> 或点顶栏 <b>「保存」</b> 可直接覆盖原文件；首次保存未绑定句柄的曲谱会弹出一次定位框，之后 <span class="help-kbd">Ctrl+S</span> 均静默覆盖。点顶栏 <b>「导出」</b> 则可另存为新副本。</li>
+        </ul>
+      </div>
+      <div class="help-sec">
+        <h4>4. 学习模式（静音跟弹练习）</h4>
+        <ul class="help-list">
+          <li>点击工具栏 <b>「学习」</b> 按钮开关。开启后按 <span class="help-kbd">空格</span> 开始或暂停，曲谱<b>静音</b>滚动（先给 1.5 秒预备），由你用 <span class="help-kbd">Q~U</span> / <span class="help-kbd">A~J</span> / <span class="help-kbd">Z~M</span> 或点击琴键发声。</li>
+          <li><b>判定</b>：音符起点到达播放头前后的浅色判定带（±160ms）内按对键 = 击中，音符<b>变亮</b>；走出判定带还没按 = 错过，音符<b>标红</b>。只判按下，不判松开。</li>
+          <li><b>提示</b>：即将要弹的琴键会提前亮起并从底部逐渐「灌满」，进入判定带时描边加粗；曲名右侧显示「下一个」音名。底栏实时统计击中 / 错过 / 命中率。</li>
+          <li>太快跟不上？把「速度」调到 0.5×（判定窗口按真实时间计算，变速手感不变）。按 <span class="help-kbd">空格</span> 暂停后再继续，只重判之后未弹的音符，适合分段反复练。学习模式下卷帘不可编辑，防止误触改谱。</li>
         </ul>
       </div>
     </div>

@@ -42,6 +42,11 @@
   var DEFAULT_DUR = 320;      /* 编辑模式下新加音符的默认时值 */
   var END_PAD_MS = 900;       /* 曲尾判定留白 */
 
+  /* 学习模式（静音跟弹）：以下都是「真实时间」毫秒，换算到乐谱时间要 × speed（变速时手感不变） */
+  var LEARN_GOOD_MS = 160;    /* 判定窗口半宽：|偏差| ≤ 160ms 算击中；只判按下，不判松开（原琴无延音） */
+  var LEARN_HINT_MS = 1200;   /* 琴键提前多久开始亮起提示 */
+  var LEARN_PREROLL_MS = 1500;/* 开始 / 继续时的预备时间，给第一个音留出反应时间 */
+
   /* ═══════════════════ DOM ═══════════════════ */
 
   var el = {};
@@ -56,7 +61,7 @@
       'btnStepBack', 'btnStepFwd',
       'speed', 'speedVal', 'loop', 'autoplay', 'btnPlayMode', 'playModeLabel',
       'tNow', 'tTotal', 'seek', 'seekWrap', 'seekFill', 'seekThumb',
-      'keyboard', 'btnPlayKeys', 'playHint', 'btnRecord', 'btnRecordLabel',
+      'keyboard', 'btnPlayKeys', 'playHint', 'btnRecord', 'btnRecordLabel', 'btnLearn', 'learnHud',
       'btnHelp', 'helpModal', 'btnHelpClose',
       'modePlay', 'modeEdit',
       'editBar', 'editInfo', 'btnTimeLeft', 'btnTimeRight', 'btnPitchDown', 'btnPitchUp',
@@ -110,6 +115,16 @@
     playKeys: true,
     recording: false,
     recActiveNotes: {},
+
+    /* 学习模式：判定结果直接挂在音符对象的 _learn 上（'hit' | 'miss'），不会被序列化 */
+    learn: {
+      on: false,
+      judgeFrom: 0,         /* 本轮只判 start >= judgeFrom 的音符（从中间开始时，前面的不算错过） */
+      missCursor: 0,
+      hit: 0, miss: 0,
+      keyFx: {},            /* 琴键闪烁 k -> {kind, until} */
+      hintState: {}         /* 琴键提示缓存，避免每帧写 DOM */
+    },
 
     edit: {
       on: true,
@@ -998,6 +1013,7 @@
   }
 
   function resetToEmptyState() {
+    setLearnMode(false, true);
     state.selectedId = null;
     state.current = null;
     state.currentEntry = null;
@@ -1176,6 +1192,7 @@
     if (!entry) return;
 
     stopPlayback();
+    learnResetStats();
     justHandledDrag = false;
     dragSession = null;
     state.selectedId = id;
@@ -1331,6 +1348,7 @@
   function currentScoreMs() {
     if (state.playing && state.engine) {
       var raw = scoreMsAt(engNow());
+      if (state.learn.on) return clamp(raw, -LEARN_PREROLL_MS * 2.5, duration() + 5000);  /* 允许负值：预备拍 */
       return state.recording ? Math.max(0, raw) : clamp(raw, 0, duration() + 5000);
     }
     return state.posMs;
@@ -1411,6 +1429,7 @@
 
   function toggleRecording(forceVal) {
     var next = (typeof forceVal === 'boolean') ? forceVal : !state.recording;
+    if (next && state.learn.on) setLearnMode(false, true);
     if (next && !state.current) {
       createNewScore({ silent: true });
     }
@@ -1480,11 +1499,17 @@
     drawRoll(currentScoreMs());
   }
 
-  function startPlayback(fromMs) {
+  function startPlayback(fromMs, noPreroll) {
     var sc = state.current;
     if (!sc) return;
     clearLiveRecordedFlags();
-    fromMs = state.recording ? Math.max(0, fromMs) : clamp(fromMs, 0, duration());
+    var minFrom = (state.learn.on && noPreroll) ? -LEARN_PREROLL_MS * 2.5 : 0;  /* 预备拍中途变速不跳回 0 */
+    fromMs = state.recording ? Math.max(0, fromMs) : clamp(fromMs, minFrom, duration());
+    if (state.learn.on && !noPreroll) {
+      /* 学习模式：倒退一段预备时间，并从这里开始新一轮判定 */
+      fromMs -= LEARN_PREROLL_MS * state.speed;
+      learnBegin(fromMs);
+    }
     state.baseCtxTime = engNow();
     state.baseScoreMs = fromMs;
     state.posMs = fromMs;
@@ -1506,7 +1531,7 @@
       var n = notes[state.cursor];
       var w = ctxTimeAt(n.start);
       if (w > limit) break;
-      if (!n._liveRecorded) {
+      if (!n._liveRecorded && !state.learn.on) {   /* 学习模式不实际发声，只走时间轴 */
         var startMs = Math.max(n.start, nowScore);
         if (n.end > startMs) {
           var when = Math.max(w, now + 0.004);
@@ -1519,7 +1544,9 @@
     }
 
     if (!state.recording && nowScore >= duration() + END_PAD_MS) {
-      if (state.playMode === 'single' || state.loop) {
+      if (state.learn.on) {
+        learnFinish();
+      } else if (state.playMode === 'single' || state.loop) {
         startPlayback(0);
       } else if (state.playMode === 'order') {
         var list = playableEntries();
@@ -1654,6 +1681,199 @@
     toast('已切换为：' + cur.label, 'ok', 1600);
   }
 
+  /* ═══════════════════ 学习模式（静音滚动 + 按键判定） ═══════════════════
+     · 播放时曲谱不发声，只推进时间轴；用户敲键 / 点琴键才发声
+     · 只判「按下」：音符起点 ±LEARN_GOOD_MS 内按对键 = 击中（卷帘音符变亮、琴键闪绿）
+       起点过了判定窗口还没按 = 错过（音符标红、琴键闪红）；不判松开（原琴没有延音）
+     · 琴键提前 LEARN_HINT_MS 亮起提示，并随音符逼近从底部「灌满」，进入判定窗口时描边加粗 */
+
+  function learnWinScore() { return LEARN_GOOD_MS * state.speed; }
+
+  /** notes 中第一个 start >= ms 的下标 */
+  function lowerBoundStart(notes, ms) {
+    var i = upperBoundStart(notes, ms);
+    while (i > 0 && notes[i - 1].start >= ms) i--;
+    return i;
+  }
+
+  function learnClearMarks(fromMs) {
+    var sc = state.current;
+    if (!sc || !sc.notes) return;
+    for (var i = 0; i < sc.notes.length; i++) {
+      var n = sc.notes[i];
+      if (n._learn && (fromMs == null || n.start >= fromMs)) delete n._learn;
+    }
+  }
+
+  function learnRecount() {
+    var L = state.learn;
+    L.hit = L.miss = 0;
+    var sc = state.current;
+    if (!sc || !sc.notes) return;
+    for (var i = 0; i < sc.notes.length; i++) {
+      var m = sc.notes[i]._learn;
+      if (m === 'hit') L.hit++;
+      else if (m === 'miss') L.miss++;
+    }
+  }
+
+  function learnResetStats() {
+    var L = state.learn;
+    learnClearMarks(null);
+    L.hit = L.miss = 0;
+    L.keyFx = {};
+    L.judgeFrom = 0;
+    L.missCursor = 0;
+    updateLearnHud();
+  }
+
+  /** 新一轮判定从 fromMs 开始：清掉其后的旧判定，之前的结果保留（便于分段反复练） */
+  function learnBegin(fromMs) {
+    var L = state.learn, sc = state.current;
+    if (!sc) return;
+    L.judgeFrom = fromMs;
+    learnClearMarks(fromMs);
+    learnRecount();
+    L.keyFx = {};
+    L.missCursor = lowerBoundStart(sc.notes, fromMs);
+    updateLearnHud();
+  }
+
+  /** 用户按下键 k：在判定窗口内找同键、未判定、离当前时间最近的音符 */
+  function learnJudgeKey(k) {
+    var L = state.learn, sc = state.current;
+    if (!L.on || !sc || !state.playing) return;
+    var t = currentScoreMs(), win = learnWinScore(), notes = sc.notes;
+    var best = null, bestD = Infinity;
+    for (var i = lowerBoundStart(notes, t - win); i < notes.length; i++) {
+      var n = notes[i];
+      if (n.start > t + win) break;
+      if (n.key !== k || n._learn || n.start < L.judgeFrom) continue;
+      var d = Math.abs(n.start - t);
+      if (d < bestD) { best = n; bestD = d; }
+    }
+    if (!best) return;
+    best._learn = 'hit';
+    L.hit++;
+    L.keyFx[k] = { kind: 'hit', until: Date.now() + 160 };
+    updateLearnHud();
+  }
+
+  /** 每帧：起点已越过判定窗口仍未击中的音符 → 错过 */
+  function learnTick(t) {
+    var L = state.learn, sc = state.current;
+    if (!sc) return;
+    var notes = sc.notes, lim = t - learnWinScore(), changed = false;
+    if (L.missCursor > notes.length) L.missCursor = notes.length;
+    while (L.missCursor < notes.length && notes[L.missCursor].start < lim) {
+      var n = notes[L.missCursor++];
+      if (n._learn || n.start < L.judgeFrom) continue;
+      n._learn = 'miss';
+      L.miss++;
+      changed = true;
+      L.keyFx[n.key] = { kind: 'miss', until: Date.now() + 260 };
+    }
+    if (changed) updateLearnHud();
+  }
+
+  function learnSummaryText() {
+    var L = state.learn, total = L.hit + L.miss;
+    if (!total) return '';
+    return '命中 ' + L.hit + '/' + total + '（' + Math.round(L.hit / total * 100) + '%）· 错过 ' + L.miss;
+  }
+
+  function learnFinish() {
+    learnTick(Infinity);
+    stopPlayback();
+    var s = learnSummaryText();
+    toast(s ? '练习完成：' + s : '练习完成', 'ok', 6500);
+    updateLearnHud();
+  }
+
+  function updateLearnHud() {
+    if (!el.learnHud) return;
+    var L = state.learn;
+    if (el.learnHud.hidden === L.on) el.learnHud.hidden = !L.on;
+    if (!L.on) return;
+    var html;
+    if (!state.current) {
+      html = '学习模式 · 请先选择曲目';
+    } else {
+      var total = L.hit + L.miss;
+      html =
+        '<span class="lh-hit">击中 <b>' + L.hit + '</b></span>' +
+        '<span class="lh-miss">错过 <b>' + L.miss + '</b></span>' +
+        '<span>命中率 <b>' + (total ? Math.round(L.hit / total * 100) + '%' : '—') + '</b></span>' +
+        (!state.playing && !total ? '<span>按空格开始 / 暂停 · 琴键亮起时敲对应键</span>' : '');
+    }
+    if (el.learnHud.__html !== html) { el.learnHud.__html = html; el.learnHud.innerHTML = html; }
+  }
+
+  function setLearnMode(on, silent) {
+    on = !!on;
+    if (on === state.learn.on) return;
+    if (on && !state.current) { toast('请先选择一首曲目，再进入学习模式', 'err'); return; }
+    if (on && state.recording) toggleRecording(false);
+    var wasPlaying = state.playing;
+    if (wasPlaying) pausePlayback();
+    state.learn.on = on;
+    learnResetStats();
+    if (on) clearSelection();
+    if (el.btnLearn) {
+      el.btnLearn.classList.toggle('is-on', on);
+      el.btnLearn.setAttribute('aria-pressed', on ? 'true' : 'false');
+    }
+    if (el.appRoot) el.appRoot.classList.toggle('is-learning', on);
+    updateLearnHud();
+    updateEditBar();
+    if (!silent) {
+      toast(on
+        ? '学习模式：曲谱静音滚动，琴键亮起时按下对应键（Q~U / A~J / Z~M 或点琴键），可配合速度滑块放慢'
+        : '已退出学习模式', 'ok', on ? 4600 : 1600);
+    }
+    if (wasPlaying) startPlayback(state.posMs);
+    drawRoll(currentScoreMs());
+  }
+
+  /** 琴键提示 + 击中/错过闪烁；返回下一个该弹的音（显示在曲名右侧） */
+  function learnUpdateKeys(t) {
+    var L = state.learn, sc = state.current;
+    var hint = {}, next = null, chord = 0;
+    var win = learnWinScore(), lead = LEARN_HINT_MS * state.speed;
+    if (L.on && sc) {
+      var notes = sc.notes;
+      for (var i = lowerBoundStart(notes, t - win); i < notes.length; i++) {
+        var n = notes[i];
+        if (n.start > t + lead) break;
+        if (n._learn) continue;
+        if (state.playing && n.start < L.judgeFrom) continue;
+        if (hint[n.key] == null) hint[n.key] = n.start;
+        if (!next) { next = n; chord = 1; }
+        else if (n.start - next.start < 30) chord++;
+      }
+    }
+    var now = Date.now();
+    for (var k in keyEls) {
+      var node = keyEls[k];
+      var hs = L.hintState[k] || (L.hintState[k] = { h: '', due: false, hinted: false, fx: '' });
+      var hinted = hint[k] != null;
+      var h = hinted ? clamp(1 - (hint[k] - t) / lead, 0, 1) : 0;
+      var hv = (Math.round(h * 50) / 50).toFixed(2);
+      var due = hinted && Math.abs(hint[k] - t) <= win;
+      var kf = L.keyFx[k];
+      var fx = (L.on && kf && kf.until > now) ? kf.kind : '';
+      if (hs.h !== hv) { hs.h = hv; node.style.setProperty('--h', hv); }
+      if (hs.hinted !== hinted) { hs.hinted = hinted; node.classList.toggle('is-hinted', hinted); }
+      if (hs.due !== due) { hs.due = due; node.classList.toggle('is-due', due); }
+      if (hs.fx !== fx) {
+        hs.fx = fx;
+        node.classList.toggle('is-hit', fx === 'hit');
+        node.classList.toggle('is-miss', fx === 'miss');
+      }
+    }
+    return { next: next, chord: chord };
+  }
+
   /**
    * 播放位置 t(ms) 处正在响的音符。
    * 回溯上界用精确值：只要 t - start >= maxNoteMs，更早的音必然已结束。
@@ -1707,7 +1927,9 @@
         html.push(
           '<div class="key" data-key="' + k + '" data-pitch="' + p + '" style="--e:0">' +
             '<div class="key-base">' + face + '</div>' +
+            '<div class="key-hint"></div>' +
             '<div class="key-lit">' + face + '</div>' +
+            '<div class="key-fx"></div>' +
           '</div>'
         );
       });
@@ -1741,6 +1963,7 @@
     state.audition[k] = Date.now() + 180;
     triggerLiveNote(p, function () { return !!pointerActiveKeys[k]; }, 0.45, 0.95);
     if (state.recording) recordNoteStart(k);
+    if (state.learn.on) learnJudgeKey(k);
   }
 
   function releasePointerKey(k) {
@@ -1906,6 +2129,9 @@
     }
 
     if (ev.button !== 0) return;
+
+    // 学习模式：只保留「刻度尺跳转」，主网格不做任何编辑，避免误触改谱
+    if (state.learn.on && !(y <= g.plotTop && x >= g.GUT)) { markDragHandled(); return; }
 
     // 顶部时间刻度尺区域：轻点跳转播放头，横向拖拽拉出时间选区供剪辑
     if (y <= g.plotTop && x >= g.GUT) {
@@ -2247,6 +2473,7 @@
 
   /* 无模式点击：刻度尺已在 pointerdown 跳转；命中音符 -> 选中；空白网格 -> 新增 */
   function handleRollEdit(g, x, y) {
+    if (state.learn.on) return;
     if (y <= g.plotTop || x < g.GUT) return;
     state.edit.timeRange = null;
     state.edit.boxRect = null;
@@ -2350,7 +2577,11 @@
         noteHigh: '#438570',
         noteHot: '#53b896',
         selStroke: '#e3e6e3',
-        boxFill: 'rgba(69, 158, 128, 0.16)'
+        boxFill: 'rgba(69, 158, 128, 0.16)',
+        learnHit: '#5df0b5',
+        learnMiss: '#f0625a',
+        learnBand: 'rgba(69, 158, 128, 0.13)',
+        learnBandEdge: 'rgba(69, 158, 128, 0.45)'
       };
     }
     return {
@@ -2376,7 +2607,11 @@
       noteHigh: '#8fae9f',
       noteHot: '#2f6b58',
       selStroke: '#22252b',
-      boxFill: 'rgba(47, 107, 88, 0.12)'
+      boxFill: 'rgba(47, 107, 88, 0.12)',
+      learnHit: '#1fcf8f',
+      learnMiss: '#e0483e',
+      learnBand: 'rgba(47, 107, 88, 0.08)',
+      learnBandEdge: 'rgba(47, 107, 88, 0.30)'
     };
   }
 
@@ -2496,8 +2731,19 @@
 
     /* 播放头 */
     var hx = g.GUT + g.plotW * 0.25;
+    var learnOn = state.learn.on;
+    var learnWin = learnOn ? learnWinScore() : 0;
+    if (learnOn) {
+      /* 判定带：音符起点落在这个范围内按下即算击中 */
+      var bw2 = learnWin * pixPerMs;
+      ctx.fillStyle = pal.learnBand;
+      ctx.fillRect(hx - bw2, g.plotTop, bw2 * 2, g.plotH);
+      ctx.fillStyle = pal.learnBandEdge;
+      ctx.fillRect(hx - bw2, g.plotTop, 1, g.plotH);
+      ctx.fillRect(hx + bw2 - 1, g.plotTop, 1, g.plotH);
+    }
     ctx.fillStyle = pal.accent;
-    ctx.fillRect(hx - 0.5, g.plotTop, 1, g.plotH);
+    ctx.fillRect(hx - 0.5, g.plotTop, learnOn ? 2 : 1, g.plotH);
 
     /* 音符 */
     var notes = state.current.notes;
@@ -2518,11 +2764,26 @@
         : Math.min(W - g.PAD, g.xOf(n.end));
       if (x1 - x0 < 2) x1 = x0 + 2;
       var hot = isRecActive || (n.start <= t && n.end > t);
+      var lm = null;
+      if (learnOn) {
+        lm = n._learn || null;
+        hot = !lm && Math.abs(n.start - t) <= learnWin;   /* 学习模式：「现在该按」的音符加深 */
+      }
 
       /* 低/中/高三排用同一个强调色的三级明度，保持淡雅 */
-      ctx.fillStyle = hot ? pal.noteHot
+      ctx.fillStyle = lm === 'miss' ? pal.learnMiss
+        : lm ? pal.learnHit
+        : hot ? pal.noteHot
         : (n.pitch < 60 ? pal.noteLow : (n.pitch < 72 ? pal.noteMid : pal.noteHigh));
-      rr(ctx, x0, yy + 1, x1 - x0, barH, 2);
+      if (lm === 'hit') {
+        ctx.save();
+        ctx.shadowColor = pal.learnHit;
+        ctx.shadowBlur = 6;
+        rr(ctx, x0, yy + 1, x1 - x0, barH, 2);
+        ctx.restore();
+      } else {
+        rr(ctx, x0, yy + 1, x1 - x0, barH, 2);
+      }
 
       if (isNoteSelected(n)) {
         ctx.strokeStyle = pal.selStroke;
@@ -3114,8 +3375,10 @@
     if (state.recording) {
       syncActiveRecNotes(t);
     }
+    if (state.learn.on && state.playing) learnTick(t);
 
-    var act = shouldShowKeys() ? activeAt(t) : [];
+    /* 学习模式不点亮「曲谱正在响的键」（那等于替你弹了），改由 learnUpdateKeys 给出提前提示 */
+    var act = (shouldShowKeys() && !state.learn.on) ? activeAt(t) : [];
     var keys = {}, top = null;
     for (var i = 0; i < act.length; i++) {
       keys[act[i].key] = true;
@@ -3123,12 +3386,15 @@
     }
     setKeys(keys);
     animateKeys(dt);
+    var lk = learnUpdateKeys(t);
+    if (state.learn.on) top = lk.next;
 
     if (top) {
       var nm = pitchName(top.pitch);
       if (el.npNoteName.textContent !== nm) el.npNoteName.textContent = nm;
       el.npNoteName.classList.remove('is-idle');
       var sol = (solfege(top.pitch) || '') + ' · ' + top.key;
+      if (state.learn.on) sol = '下一个 · ' + sol + (lk.chord > 1 ? ' （和弦 ' + lk.chord + ' 键）' : '');
       if (el.npNoteSol.textContent !== sol) el.npNoteSol.textContent = sol;
     } else {
       if (el.npNoteName.textContent !== '—') el.npNoteName.textContent = '—';
@@ -3137,11 +3403,13 @@
     }
 
     if (el.liveText) {
-      var want = state.recording
+      var want = state.learn.on
+        ? (state.playing ? (t < 0 ? '预备…' : '学习中') : '学习模式')
+        : state.recording
         ? (state.playing ? '录制中' : '待命录制')
         : (state.playing ? '播放中' : (state.current ? (state.posMs > 0 ? '已暂停' : '就绪') : '空闲'));
       if (el.liveText.textContent !== want) el.liveText.textContent = want;
-      el.liveText.classList.toggle('is-on', state.playing || state.recording);
+      el.liveText.classList.toggle('is-on', state.playing || state.recording || state.learn.on);
     }
 
     var d = duration();
@@ -3387,6 +3655,10 @@
     if (el.btnStepBack) el.btnStepBack.addEventListener('click', function () { stepTimestamp(-getSnapMs()); });
     if (el.btnStepFwd) el.btnStepFwd.addEventListener('click', function () { stepTimestamp(getSnapMs()); });
     if (el.btnRecord) el.btnRecord.addEventListener('click', function () { toggleRecording(); });
+    if (el.btnLearn) el.btnLearn.addEventListener('click', function () {
+      setLearnMode(!state.learn.on);
+      el.btnLearn.blur();
+    });
     if (el.btnHelp && el.helpModal) {
       el.btnHelp.addEventListener('click', function () {
         el.helpModal.hidden = !el.helpModal.hidden;
@@ -3408,10 +3680,10 @@
 
     el.speed.addEventListener('input', function () {
       var v = parseFloat(el.speed.value);
-      var keep = state.playing ? clamp(scoreMsAt(engNow()), 0, duration()) : state.posMs;
+      var keep = state.playing ? clamp(scoreMsAt(engNow()), state.learn.on ? -Infinity : 0, duration()) : state.posMs;
       state.speed = v;
       el.speedVal.textContent = v.toFixed(2) + '×';
-      if (state.playing) startPlayback(keep); else state.posMs = keep;
+      if (state.playing) startPlayback(keep, true); else state.posMs = keep;
       scheduleSaveWorkspace();
     });
     if (el.btnPlayMode) el.btnPlayMode.addEventListener('click', cyclePlayMode);
@@ -3595,7 +3867,7 @@
     if (e.ctrlKey || e.altKey || e.metaKey) return;
 
     /* 编辑模式：Delete / Backspace 自动按当前选中态执行（选音符 -> 删音符；选表头时间列 -> 删时间段并前移） */
-    if (state.edit.on && (e.key === 'Delete' || e.key === 'Backspace')) {
+    if (state.edit.on && !state.learn.on && (e.key === 'Delete' || e.key === 'Backspace')) {
       e.preventDefault();
       editDelete();
       return;
@@ -3645,13 +3917,14 @@
     if (e.key === 'ArrowUp') { e.preventDefault(); jumpTrack(-1, state.playing); return; }
     if (e.key === 'ArrowDown') { e.preventDefault(); jumpTrack(1, state.playing); return; }
 
-    /* 键盘弹奏 / 录制：把字母键映射到 21 键 */
-    if ((state.playKeys || state.recording) && e.key && e.key.length === 1) {
+    /* 键盘弹奏 / 录制 / 学习：把字母键映射到 21 键 */
+    if ((state.playKeys || state.recording || state.learn.on) && e.key && e.key.length === 1) {
       var k = e.key.toUpperCase();
       if (FALLBACK_KEY_TO_PITCH[k] != null && !state.heldKeys[k]) {
         e.preventDefault();
         state.heldKeys[k] = true;
         if (state.recording) recordNoteStart(k);
+        if (state.learn.on) learnJudgeKey(k);
         if (!ensureEngine()) return;
         triggerLiveNote(keyToPitch(k), function () { return !!state.heldKeys[k]; }, state.recording ? 3.5 : 0.6, 0.92);
       }

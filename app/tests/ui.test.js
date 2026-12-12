@@ -267,16 +267,23 @@ function pageScript(scoreUrls) {
 
     /* ───────── 7. 3 模播放按钮循环切换 ───────── */
     const modeBtn = $('#btnPlayMode');
-    ok('默认模式为「列表循环」', /列表循环/.test(modeBtn.textContent) && $('#autoplay').checked && !$('#loop').checked);
+    const modeIconOk = () => {
+      const svg = modeBtn.querySelector('svg.ico-mode');
+      if (!svg) return false;
+      const cs = getComputedStyle(svg);
+      return cs.fill === 'none' && cs.stroke && cs.stroke !== 'none';
+    };
+    ok('默认模式为「列表循环」且图标为线条描边', /列表循环/.test(modeBtn.textContent) && $('#autoplay').checked && !$('#loop').checked && modeIconOk());
     modeBtn.click();
     await sleep(100);
-    ok('点击一切到「单曲循环」', /单曲循环/.test(modeBtn.textContent) && $('#loop').checked && !$('#autoplay').checked);
+    const singleTxt = modeBtn.querySelector('svg.ico-mode text');
+    ok('点击一切到「单曲循环」且图标与数字 1 渲染正常', /单曲循环/.test(modeBtn.textContent) && $('#loop').checked && !$('#autoplay').checked && modeIconOk() && singleTxt && getComputedStyle(singleTxt).fill !== 'none');
     modeBtn.click();
     await sleep(100);
-    ok('点击二切到「顺序播放」', /顺序播放/.test(modeBtn.textContent) && !$('#loop').checked && !$('#autoplay').checked);
+    ok('点击二切到「顺序播放」且图标为线条描边', /顺序播放/.test(modeBtn.textContent) && !$('#loop').checked && !$('#autoplay').checked && modeIconOk());
     modeBtn.click();
     await sleep(100);
-    ok('点击三回回「列表循环」', /列表循环/.test(modeBtn.textContent) && $('#autoplay').checked && !$('#loop').checked);
+    ok('点击三回回「列表循环」', /列表循环/.test(modeBtn.textContent) && $('#autoplay').checked && !$('#loop').checked && modeIconOk());
 
     /* ───────── 8. 方案 B 热更新（重新导入同名曲目，原地热重载） ───────── */
     const starLi = [...document.querySelectorAll('#scoreList li[data-id]')].find(li => /小星星/.test(li.textContent));
@@ -539,6 +546,68 @@ function pageScript(scoreUrls) {
     ok('长音中途存在短音时，后半段右边缘仍可识别并拉长（cursor=' + edgeCursor + ', ' + longDurMs + 'ms -> ' + longDurAfterMs + 'ms）',
       edgeCursor === 'ew-resize' && longDurAfterMs > longDurMs,
       longInfoBefore + ' -> ' + longInfoAfter);
+
+    /* ───────── 13. 学习模式：静音滚动 / 琴键提示 / 击中与错过 / 禁止改谱 ───────── */
+    const starLiLearn = [...document.querySelectorAll('#scoreList li[data-id]')].find(li => /小星星/.test(li.textContent));
+    if (starLiLearn) { starLiLearn.click(); await sleep(200); }
+    const countBeforeLearn = notesCount();
+    $('#btnLearn').click();
+    await sleep(100);
+    ok('开启学习模式：按钮激活、HUD 显示、编辑提示隐藏',
+      $('#btnLearn').classList.contains('is-on') && !$('#learnHud').hidden && getComputedStyle($('#editInfo')).display === 'none');
+
+    /* 学习模式下点击卷帘主网格不应新增音符 */
+    const rLearn = cv.getBoundingClientRect();
+    cv.dispatchEvent(new MouseEvent('click', { clientX: Math.round(rLearn.left + rLearn.width * 0.6), clientY: Math.round(rLearn.top + rLearn.height * 0.4), bubbles: true }));
+    await sleep(60);
+    ok('学习模式下卷帘主网格防误触（音符数不变）', notesCount() === countBeforeLearn, countBeforeLearn + ' -> ' + notesCount());
+
+    /* 开始学习播放：击中第一个到达判定带的音，漏掉后续音 */
+    $('#btnPlay').click();
+    let learnSawHint = false, learnPressed = false;
+    const learnT0 = performance.now();
+    await new Promise(done => {
+      function step() {
+        const hudTxt = $('#learnHud').textContent;
+        const hitM = /击中\\s*(\\d+)/.exec(hudTxt);
+        const missM = /错过\\s*(\\d+)/.exec(hudTxt);
+        const hitN = hitM ? parseInt(hitM[1], 10) : 0;
+        const missN = missM ? parseInt(missM[1], 10) : 0;
+        if (document.querySelector('.key.is-hinted')) learnSawHint = true;
+        if (!learnPressed && $('#btnPlay').classList.contains('is-playing')) {
+          const dueNode = document.querySelector('.key.is-due');
+          if (dueNode) {
+            const k = dueNode.dataset.key.toLowerCase();
+            document.dispatchEvent(new KeyboardEvent('keydown', { key: k, bubbles: true }));
+            setTimeout(() => document.dispatchEvent(new KeyboardEvent('keyup', { key: k, bubbles: true })), 40);
+            learnPressed = true;
+          }
+        }
+        if ((hitN >= 1 && missN >= 1) || performance.now() - learnT0 > 6000) return done();
+        requestAnimationFrame(step);
+      }
+      step();
+    });
+    /* 空格可暂停学习播放 */
+    document.dispatchEvent(new KeyboardEvent('keydown', { key: ' ', code: 'Space', bubbles: true }));
+    await sleep(100);
+    ok('学习模式下按空格可暂停播放', !$('#btnPlay').classList.contains('is-playing'));
+    $('#btnStop').click();
+    await sleep(80);
+    const learnHudFinal = $('#learnHud').textContent;
+    const finalHit = parseInt((/击中\\s*(\\d+)/.exec(learnHudFinal) || [, '0'])[1], 10);
+    const finalMiss = parseInt((/错过\\s*(\\d+)/.exec(learnHudFinal) || [, '0'])[1], 10);
+    ok('学习模式琴键提示与击中/错过判定正常（' + learnHudFinal + '）',
+      learnSawHint && finalHit >= 1 && finalMiss >= 1, learnHudFinal);
+
+    /* 按 L 键不会误触退出学习模式，需点击「学习」按钮退出 */
+    document.dispatchEvent(new KeyboardEvent('keydown', { key: 'l', code: 'KeyL', bubbles: true }));
+    await sleep(80);
+    ok('按 L 键不会误触关闭学习模式', $('#btnLearn').classList.contains('is-on'));
+    $('#btnLearn').click();
+    await sleep(100);
+    ok('点击「学习」按钮退出学习模式，恢复编辑栏',
+      !$('#btnLearn').classList.contains('is-on') && $('#learnHud').hidden && getComputedStyle($('#editInfo')).display !== 'none');
 
     return out.join('\\n');
   } catch (e) {
